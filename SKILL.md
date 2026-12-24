@@ -1,0 +1,254 @@
+---
+name: facebook-browser
+description: Use when scraping Facebook pages/posts with saved login.
+tags: [facebook, playwright, scraping, browser-automation, session]
+related_skills: []
+---
+
+# Facebook Browser Automation
+
+Read-only Facebook scraping with Playwright using a **manual login + persistent
+browser profile**. The user logs in once by hand; future runs reuse the saved
+session without re-login. No posting, commenting, messaging, liking, or account
+modification is ever performed. CAPTCHA / checkpoints are never bypassed.
+
+## When to use
+
+- The user gives a Facebook **Page/Profile URL** and wants posts, dates, text,
+  URLs, comments/replies and public engagement metrics.
+- The user gives a Facebook **Post URL** and wants the post + comments/replies.
+- The user wants to check, refresh, log out of, or delete the saved session.
+
+## Skill files
+
+```
+scripts/fb              CLI launcher (resolves the Playwright venv)
+scripts/fb.py           CLI argument parsing + exit codes
+scripts/fb_session.py   login / status / logout / delete-session, profile paths
+scripts/fb_scrape.py    page + post scraping (scroll, expand comments, limits)
+scripts/fb_extract_js.py  DOM extraction JavaScript (legacy + 2026 DOM)
+scripts/fb_extract.py   normalisation / date parsing / comment trees
+scripts/fb_export.py    JSON / CSV / Markdown writers
+scripts/setup.sh        one-time venv + dependency install
+tests/                  offline fixture tests (old DOM + new DOM, no login needed)
+requirements.txt        playwright==1.62.0
+README.md               install, usage, verification, security notes
+```
+
+Runtime data (never committed): `~/.local/share/facebook-browser/`
+- `profile/` persistent Chromium profile (cookies, localStorage) — mode 0700
+- `session_state.json` storage-state backup — mode 0600
+- `outputs/` exported JSON/CSV/MD files
+
+Override the data dir with `FB_DATA_DIR=/path`.
+
+## Commands
+
+All commands go through the launcher (absolute path):
+
+```bash
+FB=~/.hermes/skills/social-media/facebook-browser/scripts/fb
+```
+
+### 1. Login (manual, headed)
+
+```bash
+$FB login
+```
+
+Opens a visible Chromium window on facebook.com. Tell the user to log in by
+hand and then **close the window**. The command detects the `c_user` cookie
+automatically, saves the session, and waits for the window to close.
+Never ask for the user's password or type credentials.
+
+### 2. Session status
+
+```bash
+$FB status --json
+```
+
+Exit code `0` = valid session. `2` = no session / expired → ask the user to run
+`$FB login`. `status: verification_required` = user must complete a
+CAPTCHA/checkpoint manually via `$FB login`.
+
+### 3. Scrape a Page timeline
+
+```bash
+$FB page "https://www.facebook.com/<page>" \
+  --max-posts 20 --max-comments 50 --max-scrolls 15 --format all
+```
+
+### 4. Scrape a single Post (comments + replies)
+
+```bash
+$FB post "https://www.facebook.com/<page>/posts/<id>" \
+  --max-comments 200 --max-scrolls 20 --format all
+```
+
+Useful flags (both `page` and `post`):
+- `--max-comments N` per post (page) / total (post), default 50
+- `--max-replies N` cap replies per comment thread in exports (0 = all)
+- `--max-scrolls N` scroll/expansion rounds, default 15
+- `--workers N` parallel browsers for permalink enrichment in `page` scrapes
+  (default 3; `1` = sequential). Each worker is a small non-persistent context
+  that reuses the logged-in cookies, so the persistent profile is never locked.
+- `--delay SECONDS` **upper bound** for adaptive DOM polls, with jitter,
+  default 1.0 (it is no longer a fixed sleep between actions)
+- `--format all|json,csv,md`
+- `--out DIR` / `--name STEM` export location and filename
+- `--headed` show the browser (default headless)
+- `--no-expand-comments` skip clicking "view more comments/replies"
+- `--json` machine-readable output only (always used for scrape summaries)
+
+### 5. Logout / delete session
+
+```bash
+$FB logout              # clear cookies, keep profile
+$FB delete-session --yes # remove profile + saved state (exports kept)
+```
+
+## How scraping works (2026 Facebook DOM)
+
+- Feed posts are not `role=article` any more. Cards are detected via
+  `[data-ad-preview="message"]` / `div[data-virtualized="false"]`; comments are
+  flat `div[role=article][aria-label="Comment by ... | Reply by ..."]`.
+- Page scrape phase 1 discovers posts by scrolling **without clicking** (feed
+  "See more"/"View more comments" open a modal/navigate, and the "Comment"
+  action opens a dialog). Phase 2 enriches posts that need full text or more
+  comments by opening their permalink in a second tab of the same session.
+- Post scrape opens the permalink, clicks only inline comment/reply expanders
+  scoped to the post container, and reads comments with authors/dates/depth.
+- Replies ("Reply by X to Y's comment") are captured with `depth` and nested in
+  JSON/MD exports when Facebook renders them.
+- Known limits: post publication dates are often absent from the 2026 card DOM
+  (comment dates and permalink-page dates do work); `/photo/` permalinks do not
+  expose the comment panel (feed data is kept and a warning is emitted); hidden
+  comments ("View hidden comments") may not all load.
+
+## Speed (how the waits work)
+
+Speed comes from three things, not from skipping content:
+
+1. **Event-driven waits.** After every action (navigate, scroll, click an
+   expander) the code polls a cheap DOM signal — card count, comment-node
+   count, visible expander count, scroll height — and continues the moment it
+   changes. `--delay` only caps those polls (default 1.0s) and adds jitter
+   between rounds. There are no fixed "sleep 2s and hope" waits left.
+2. **Lightweight pages.** Images, remote fonts and media autoplay are off at the
+   Chromium engine level (`--blink-settings=imagesEnabled=false`,
+   `--disable-remote-fonts`, autoplay gesture policy) in `fb_session`.
+   Extraction is text/DOM only, so nothing needed is lost.
+3. **Parallel permalink enrichment.** `page` scrapes fan posts that need full
+   text / more comments across `--workers` browsers (default 3), each a
+   non-persistent context seeded from `ctx.storage_state()`.
+
+Reference timings on this machine (WSL, headless): page scrape of 12 posts with
+8 permalink enrichments ≈ 40s; 2-post page scrape ≈ 15s; single post ≈ 8s;
+`fb status` ≈ 4s. If a run is slower than that, Facebook is slow or the feed is
+huge — raise `--max-scrolls`/`--max-posts` deliberately, don't add sleeps.
+
+Tuning: `--workers 1` to serialize (gentlest on rate limits), `--delay 0.5` for
+faster polling on a quick network, `--delay 2` if Facebook starts throttling.
+
+## Workflow
+
+1. Run `$FB status --json`. If it returns exit code 2 (or `status` != `valid`),
+   **stop and ask the user to log in manually** with `$FB login`, then re-check.
+2. Run `$FB page <url>` or `$FB post <url>` with the requested limits.
+3. Parse the JSON summary printed to stdout: `posts`, `comments`, `files`
+   (paths to JSON/CSV/Markdown), `warnings`, `preview`.
+4. Read/share the exported files from `files` (JSON has nested comment trees;
+   CSV has one row per post and one row per comment with `depth`).
+5. Report counts and file paths; never dump cookies, tokens or session files.
+
+## Exit codes
+
+- `0` success
+- `1` error (navigation failed, export failed, bad args)
+- `2` login required / session expired → ask user to run `$FB login`
+- `3` manual verification required (CAPTCHA / checkpoint) → ask user to run
+  `$FB login` and complete it themselves
+
+## Rules
+
+- **Never** handle, request, print, log or store the user's Facebook password.
+- **Never** print cookie values, `session_state.json` contents, or profile DB
+  contents. Only cookie names/counts may appear in summaries.
+- **Never** attempt to solve or bypass CAPTCHA, checkpoints, or access controls.
+  Detect them and hand control back to the user.
+- **Read-only**: do not post, comment, like, message, follow, or change account
+  settings. Only scroll, expand "view more", and read DOM content.
+- Do not collect unnecessary personal information; only post/comment content,
+  timestamps, links and visible metrics requested by the user.
+- Do not commit session/profile/output files to git.
+
+## Pitfalls (learned in practice)
+
+- **Nested reply text leaks into the parent comment** unless `div[dir="auto"]`
+  leaf collection excludes elements whose nearest `div[role="article"]`
+  ancestor is not the container being extracted. Apply the same owner-scoping
+  to the post-text fallback, otherwise comment text can win the longest-text
+  pick. See `references/facebook-dom-extraction.md`.
+- **Playwright persistent profiles only persist cookies that have an `expires`
+  value.** Session cookies (no expiry) vanish when the context closes, which
+  silently breaks any seeded/test session. Real Facebook `c_user` cookies
+  have an expiry, so manual logins persist; when seeding a test profile, set
+  `expires` in the future.
+- **An invalid saved cookie is cleared by Facebook on the next navigation.**
+  After a failed live check the profile may report `no_session` instead of
+  `expired`; both are the same instruction to the user: run `$FB login`.
+- **`python3 -m venv` can fail on distro Pythons without `ensurepip`
+  (`python3-venv` not installed).** Fall back to the `python3` on PATH that
+  bundles pip (the Hermes-bundled interpreter works), then
+  `pip install playwright==1.62.0`; Playwright reuses any Chromium already in
+  `~/.cache/ms-playwright`. Run `scripts/setup.sh` to do this.
+- **Page name is not the first `<h1>`.** Facebook renders hidden panels (Notifications) before the page header, so `document.querySelector('h1')` often returns "Notifications". Derive the name from `document.title` (strip the leading `(N) ` and trailing ` | Facebook`) or the URL slug; for post exports use the post's author name. See `references/facebook-dom-extraction.md`.
+- **Keep `comment_id` when canonicalising comment links.** Comment permalinks live on profile URLs too (`/<user>?comment_id=…`); stripping the query collapses distinct comments into one dedupe key. Canonicalise post URLs separately (strip `comment_id`) and prefer the user-supplied permalink over a photo URL derived from comment anchors.
+- **Extraction is best-effort by design.** When 0 posts or 0 comments come back,
+  report the `warnings` field rather than retrying in a loop; Facebook markup
+  changes and some content is not visible to the logged-in account.
+- **Never trust the page identity on first paint.** While the timeline hydrates,
+  `document.title` is the placeholder `"(N) Facebook"` and the header node can
+  hold the same string, so a fast scrape names the page `"(5) Facebook"`.
+  `_wait_page_identity()` polls until title or name is real — keep it before
+  reading `PAGE_META_JS` in `scrape_page`. Don't replace it with a fixed sleep.
+- **Playwright's sync API is not thread-safe per instance.** Parallel
+  enrichment gives each worker its own `sync_playwright()` + browser context
+  built from `ctx.storage_state()`; never pass the persistent context or a page
+  across threads (the persistent profile is single-owner and locks).
+- **Don't reintroduce blind sleeps.** Waits are adaptive (`_wait_signal` on cheap
+  DOM signals); a fixed `wait_for_timeout(2000+)` per action is what made runs
+  take minutes. If a step needs longer, raise the poll budget (`delay`) or
+  `--max-scrolls`, not a hardcoded sleep.
+- **Images are disabled on purpose.** `--blink-settings=imagesEnabled=false` is
+  what keeps page loads short; text/comment extraction never needs pixels. Only
+  enable images for a screenshot/inspection task, not for scraping.
+- **Never verify with a real scrape before login.** Offline fixture test + the
+  planted-cookie `status` check cover extractor, exporter and wall detection
+  without touching the user's account.
+
+## References
+
+- `references/facebook-dom-extraction.md` — selector map, extraction rules,
+  and offline/live verification recipes.
+
+## Troubleshooting
+
+- `no display` / headed browser fails: ensure WSLg/desktop is available
+  (`/tmp/.X11-unix/X0` exists); the launcher sets `DISPLAY=:0` automatically.
+- Session keeps expiring: run `$FB login` again; close the window cleanly after
+  logging in so the profile flushes to disk.
+- 0 posts extracted: Facebook changed markup or content is restricted; report
+  the warning, do not loop forever.
+- Markdown/CSV paths are printed as JSON fields in the command summary.
+
+## Verification (no login needed)
+
+```bash
+cd ~/.hermes/skills/social-media/facebook-browser
+~/hermesworkspace/facebook-automation/.venv/bin/python tests/test_extract_fixture.py
+~/hermesworkspace/facebook-automation/.venv/bin/python tests/test_new_dom_fixture.py
+```
+
+See `references/facebook-dom-extraction.md` for the selector map and how to
+verify wall detection with a planted cookie in a throwaway `FB_DATA_DIR`.

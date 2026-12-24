@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Test Page | Facebook</title></head>
+<body>
+  <h1>Test Page</h1>
+
+  <div role="article" aria-label="Post by Test Page">
+    <h3><a href="/testpage"><strong>Test Page</strong></a></h3>
+    <a href="/testpage/posts/111111" aria-label="December 20 at 3:15 PM"><span>Dec 20</span></a>
+    <div data-ad-preview="message">
+      <div dir="auto">Hello world, this is the first post text with enough content to extract.</div>
+    </div>
+    <div>
+      <span aria-label="120 reactions">120</span>
+      <span aria-label="45 comments">45</span>
+      <span aria-label="12 shares">12</span>
+    </div>
+
+    <div role="article" aria-label="Comment by Alice">
+      <a href="/alice"><span>Alice</span></a>
+      <div dir="auto">Great post!</div>
+      <a href="/testpage/posts/111111?comment_id=9001"><span>2h</span></a>
+      <div role="article" aria-label="Reply by Bob">
+        <div dir="auto">Agreed, thanks for sharing.</div>
+        <a href="/testpage/posts/111111?comment_id=9002"><span>1h</span></a>
+      </div>
+    </div>
+
+    <div role="article" aria-label="Comment by Carol">
+      <div dir="auto">Thanks for the update</div>
+      <a href="/testpage/posts/111111?comment_id=9003"><span>30m</span></a>
+    </div>
+
+    <div role="button">View more comments</div>
+  </div>
+
+  <div role="article" aria-label="Post by Test Page">
+    <h3><a href="/testpage"><strong>Test Page</strong></a></h3>
+    <a href="/testpage/posts/222222" aria-label="2d"><span>2d</span></a>
+    <div dir="auto">Second post without the ad-preview attribute uses the fallback path.</div>
+    <div><span aria-label="7 reactions">7</span><span aria-label="3 comments">3</span></div>
+    <div role="article" aria-label="Comment by Dave">
+      <div dir="auto">Second post comment</div>
+      <a href="/testpage/posts/222222?comment_id=9100"><span>1d</span></a>
+    </div>
+  </div>
+</body>
+</html>

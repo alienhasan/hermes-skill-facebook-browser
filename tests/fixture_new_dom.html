@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>(5) Test Page | Facebook</title></head>
+<body>
+  <h1>Notifications</h1>
+  <div role="dialog" aria-label="Notifications"><div>Number of unread notifications 5</div></div>
+
+  <!-- 2026-style feed card: no role=article on the post, virtualized wrapper -->
+  <div data-virtualized="false" class="x78zum5 xdt5ytf">
+    <div class="html-div">
+      <div>
+        <h3><a href="/testpage"><strong>Test Page</strong></a></h3>
+        <span>December 24 at 8:00 AM</span>
+        <a href="/testpage/posts/555555?comment_id=1" aria-label="2h, 2 hours ago, view comment"></a>
+      </div>
+
+      <div role="button" aria-label="React with Like to Test Page's post">210</div>
+      <div role="button" aria-label="Comment on Test Page's post, 19 comments">19</div>
+      <div role="button" aria-label="Share Test Page's post, 13 shares">13</div>
+      <div aria-label="Like: 166 people"></div>
+      <div aria-label="Love: 38 people"></div>
+
+      <div data-ad-preview="message" data-ad-comet-preview="message">
+        <div dir="auto">New DOM post text here.</div>
+      </div>
+
+      <!-- comment thread (flat role=article comments + reply label) -->
+      <div role="article" aria-label="Comment by Alice 2 hours ago">
+        <a href="/alice?comment_id=1">Alice</a>
+        <div dir="auto">Great post!</div>
+        <a href="/testpage/posts/555555?comment_id=1" aria-label="2h, 2 hours ago, view comment">2h</a>
+        <div>Thursday, December 24, 2026 at 9:00 AM</div>
+      </div>
+
+      <div role="article" aria-label="Reply by Bob to Alice's comment 1 hour ago">
+        <a href="/bob?comment_id=2">Bob</a>
+        <div dir="auto">Agreed!</div>
+        <a href="/testpage/posts/555555?comment_id=2" aria-label="1h, 1 hour ago, view comment">1h</a>
+        <div>Thursday, December 24, 2026 at 10:00 AM</div>
+      </div>
+
+      <div role="button">View more comments</div>
+      <div role="button">See more</div>
+    </div>
+  </div>
+</body>
+</html>

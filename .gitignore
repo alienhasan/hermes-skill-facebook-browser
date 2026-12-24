@@ -1,0 +1,10 @@
+# Runtime data / sessions must never be committed
+data/
+*.state.json
+session_state.json
+profile/
+browser_profiles/
+outputs/
+.venv/
+__pycache__/
+*.pyc
