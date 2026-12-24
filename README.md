@@ -9,6 +9,99 @@ Markdown.
 **No bypassing:** CAPTCHA, checkpoints and login walls are detected and handed
 back to you, never bypassed.
 
+## How it works
+
+The skill is a small Python CLI (`scripts/fb`) on top of Playwright. The agent
+runs it, reads the JSON summary it prints, and hands you the exported files.
+The only browser actions it ever performs are scrolling and clicking Facebook's
+own "view more comments / replies" expanders.
+
+### 1. Login and session (manual, once)
+
+- `fb login` opens a **visible** Chromium window using a dedicated persistent
+  profile at `~/.local/share/facebook-browser/profile` (mode 0700). You type
+  your password in that window; the agent never sees, asks for or stores it.
+- When Facebook sets the `c_user` cookie, the storage state is written to
+  `session_state.json` (0600). That file plus the profile *are* the session —
+  cookie values are never printed or logged.
+- Later runs launch headless on the same profile, so no re-login is needed. If
+  the profile lost its cookies (e.g. hard shutdown), `restore_state_if_needed()`
+  re-injects the saved state.
+- Every navigation is checked for a login wall, checkpoint or CAPTCHA. On a
+  wall the command exits `2` (login needed) or `3` (manual verification needed)
+  and tells you to run `fb login`; it never tries to get past the wall.
+
+### 2. Scrape pipeline
+
+**`fb page URL`** works in two phases:
+
+1. **Discover** — load the timeline, scroll to the bottom, and after each
+   scroll run the extraction JavaScript over the whole feed. Posts are merged
+   by key (`post_id`, else permalink, else a text hash), so the same card seen
+   in several rounds dedupes. The loop stops at `--max-posts`, or when two
+   consecutive scrolls add nothing.
+2. **Enrich** — feed cards truncate long text ("… See more") and only show a
+   few comments, and clicking in the feed opens modals instead of expanding.
+   So every post that is truncated or reports more comments than were collected
+   is re-opened at its permalink, where the full text and the comment panel
+   exist, and scraped there. These are merged back into the feed record.
+   Enrichment dominates runtime, so it is fanned out over `--workers` parallel
+   browser contexts (default 3), each seeded with the logged-in cookies.
+
+**`fb post URL`** opens the permalink and runs only the enrichment step, with a
+higher default comment limit.
+
+### 3. Extracting comments and replies
+
+- Facebook's 2026 markup renders each comment/reply as a flat
+  `div[role="article"]` whose `aria-label` is `Comment by <name> …` or
+  `Reply by <name> to <parent>'s comment …`. `fb_extract_js.py` reads author,
+  text, date, reactions and the comment permalink from each one; legacy markup
+  with nested `role="article"` posts is handled too.
+- Text collection is scoped to the owning article: a leaf is skipped if its
+  nearest comment article isn't the one being read, so a nested reply's text
+  can't leak into its parent (or into the post text).
+- Date strings (`2h`, `Yesterday`, `December 24, 2026 at 8:39 AM`) are parsed
+  to `date_iso`; relative ones are flagged `date_is_approx: true`.
+- `fb_extract.py` dedupes comments and rebuilds the thread: the DOM lists
+  comments in order with a `depth`, and the tree builder nests replies under
+  their parent. JSON keeps the nested `replies`; CSV/Markdown flatten it with
+  `depth`.
+
+### 4. Adaptive waiting (why it is fast)
+
+After each action (navigate, scroll, click) the scraper polls a cheap DOM
+signal — number of cards, number of comment nodes, number of visible
+expanders, scroll height — and continues the moment it changes. `--delay` is
+the upper bound for those polls, not a fixed sleep. Images, remote fonts and
+media autoplay are disabled at the Chromium engine level (extraction is
+text-only), and permalink enrichment runs in parallel. Typical headless timings
+on a laptop: `fb status` ~4s, one post ~8s, a 2-post page ~15s, a 12-post page
+with 8 permalink enrichments ~40s. Tuning: `--workers 1` to serialize,
+`--delay 2` if Facebook starts throttling.
+
+### 5. Exports
+
+Each run writes a JSON/CSV/Markdown set (paths echoed in the summary):
+
+- `<stem>.json` — `meta` (source, page, options, counts, warnings) plus each
+  post with nested `comments[].replies`
+- `<stem>_posts.csv` — one row per post: id, URL, author, date, text,
+  reactions/comments/shares, `comments_collected`
+- `<stem>_comments.csv` — one row per comment/reply with `depth`, author,
+  date, text, reactions and comment permalink
+- `<stem>.md` — readable report, one section per post
+
+### 6. What can go wrong (and is reported, not hidden)
+
+Facebook changes its DOM and not everything is visible to every account, so
+extraction is best-effort. The summary's `warnings` list says what failed, e.g.
+`/photo/?fbid=…` permalinks don't expose a comment panel (feed data is kept),
+or a post's text was only available truncated. A zero-post run reports a
+warning instead of retrying forever. Because the account's own view is what's
+scraped, content hidden from that account (private groups, restricted
+comments) is not retrievable.
+
 ## Structure
 
 ```
@@ -99,37 +192,15 @@ profile. Log in by hand. When the session cookie appears the session is saved
 automatically; **close the browser window** to finish. The window has no time
 limit (use `--timeout 300` to auto-close after 5 minutes).
 
-### How scraping works (2026 Facebook DOM)
+### Known limitations
 
-- Feed posts no longer use `role="article"`; cards are found via
-  `[data-ad-preview="message"]` inside `div[data-virtualized="false"]`, while
-  comments are flat `div[role=article]` elements with `Comment by …` /
-  `Reply by …` labels.
-- A **page** scrape first discovers posts by scrolling (no clicks, because
-  "See more" / "View more comments" open a modal or navigate), then enriches
-  posts that need full text or more comments by opening their permalink in a
-  second tab of the same session.
-- A **post** scrape opens the permalink, clicks only inline comment/reply
-  expanders scoped to the post, and reads comments, authors, dates and depth.
-- Replies (`Reply by X to Y's comment`) are exported with `depth` and nested in
-  JSON/Markdown when Facebook renders them.
+Extraction is best-effort (mechanics are in [How it works](#how-it-works)):
 
-Known limitations (best-effort extraction):
 - Post publication dates are often absent from feed cards (comments and
   permalink pages do expose dates).
 - `/photo/?fbid=…` permalinks do not show the comment panel; feed data is kept
   and the summary lists a warning.
 - Hidden comments ("View hidden comments") may not all load.
-
-### Speed
-
-Waits are event-driven: after each action the scraper polls a cheap DOM signal
-(card count, comment-node count, visible expanders, scroll height) and continues
-as soon as it changes, so `--delay` is only an upper bound for those polls.
-Images, remote fonts and media autoplay are disabled at the Chromium engine
-level, and page scrapes enrich permalinks in parallel (`--workers`, default 3).
-Typical headless timings on a laptop: `status` ~4s, one post ~8s, a 2-post page
-~15s, a 12-post page with 8 permalink enrichments ~40s.
 
 ### 2. Check session
 
