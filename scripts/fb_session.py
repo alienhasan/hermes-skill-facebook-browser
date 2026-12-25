@@ -14,6 +14,7 @@ Security notes
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -138,6 +139,41 @@ def _browser_args() -> list[str]:
     ]
 
 
+def _profile_holders() -> list[int]:
+    """PIDs of Chromium processes using the skill profile (empty if none).
+
+    A stale Chromium holding the profile makes the next launch write into a
+    contested profile, which is one way a login silently doesn't stick.
+    """
+    target = str(profile_dir())
+    pids: list[int] = []
+    try:
+        pids_dir = os.listdir("/proc")
+    except OSError:
+        return pids
+    for pid in pids_dir:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode(errors="ignore")
+        except OSError:
+            continue
+        if target in cmd and "chrome" in cmd.lower():
+            pids.append(int(pid))
+    return pids
+
+
+def ensure_profile_free() -> None:
+    """Fail early if another Chromium still owns the profile."""
+    holders = [p for p in _profile_holders() if p != os.getpid()]
+    if holders:
+        raise RuntimeError(
+            "Another Chromium is using the skill profile (PID(s): "
+            f"{holders}). Close that window/process, then run the command again."
+        )
+
+
 def launch_context(pw, headless: bool = True, slow_mo: int = 0):
     """Launch Chromium with the dedicated persistent profile."""
     ensure_private_dir(profile_dir())
@@ -252,6 +288,28 @@ def restore_state_if_needed(ctx) -> bool:
         return False
 
 
+def _fingerprint_from_cookies(cookies) -> tuple:
+    """Hashed fingerprint of the auth cookies (values never leave this function)."""
+    parts = []
+    for c in cookies or []:
+        if c.get("name") in (LOGIN_COOKIE, "xs") and c.get("value"):
+            digest = hashlib.sha256(c["value"].encode()).hexdigest()[:16]
+            parts.append((c["name"], digest))
+    return tuple(sorted(parts))
+
+
+def _auth_fingerprint(ctx) -> tuple:
+    """Fingerprint of the context's auth cookies, to spot a NEW login.
+
+    Lets `login` distinguish a fresh login from a cookie that was already in
+    the profile (or restored from the backup) before the window opened.
+    """
+    try:
+        return _fingerprint_from_cookies(ctx.cookies())
+    except Exception:
+        return ()
+
+
 def login_wall_state(page):
     """Classify a login wall / security interstitial.
 
@@ -301,6 +359,21 @@ def login(timeout: int = 0, verbose: bool = True) -> dict:
     ensure_display()
     ensure_private_dir(profile_dir())
 
+    try:
+        ensure_profile_free()
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "logged_in": False,
+            "verified": False,
+            "verify_reason": "profile_in_use",
+            "window_closed_by_user": False,
+            "profile_dir": str(profile_dir()),
+            "state_file_written": False,
+            "cookie_count": 0,
+            "message": str(exc),
+        }
+
     print("=" * 66)
     print("[fb] Opening a dedicated Facebook login window (persistent profile).")
     print("[fb] Log in manually in the window. Do not share your password with anyone.")
@@ -311,11 +384,32 @@ def login(timeout: int = 0, verbose: bool = True) -> dict:
     logged_in = False
     closed_by_user = False
     saved_cookies = 0
+    initial_fp = None
 
     with sync_playwright() as pw:
         ctx = launch_context(pw, headless=False)
-        restore_state_if_needed(ctx)
         try:
+            # Never restore the backup here: a restored cookie must not be
+            # mistaken for a fresh login (that reported success without the
+            # user ever logging in).
+            initial_fp = _auth_fingerprint(ctx)
+            if has_login_cookie(ctx) and probe_session(ctx)["logged_in"]:
+                try:
+                    saved_cookies = save_state(ctx)
+                except Exception:
+                    pass
+                print("[fb] Already signed in to this profile; session verified.")
+                return {
+                    "ok": True,
+                    "logged_in": True,
+                    "verified": True,
+                    "verify_reason": "ok",
+                    "window_closed_by_user": False,
+                    "profile_dir": str(profile_dir()),
+                    "state_file_written": True,
+                    "cookie_count": saved_cookies,
+                    "message": "Already signed in; session verified. Nothing to do.",
+                }
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60_000)
@@ -345,18 +439,32 @@ def login(timeout: int = 0, verbose: bool = True) -> dict:
                     closed_by_user = True
                     break
 
-                if any(c.get("name") == LOGIN_COOKIE and c.get("value") for c in cookies):
+                if (any(c.get("name") == LOGIN_COOKIE and c.get("value") for c in cookies)
+                        and initial_fp is not None
+                        and _fingerprint_from_cookies(cookies) != initial_fp):
                     if not logged_in:
                         logged_in = True
                         saved_cookies = save_state(ctx)
                         print(
-                            "[fb] Login detected (session cookie present). "
+                            "[fb] New login detected (auth cookies changed). "
                             "Session saved. You can close the browser window now."
                         )
                 time.sleep(1.5)
         except KeyboardInterrupt:
             print("[fb] Interrupted - saving session if logged in.")
         finally:
+            # The user may have closed the window inside the 1.5s poll after
+            # logging in. Re-read the cookie store before the context closes so
+            # a fast login/close isn't reported as "not completed" and lost.
+            if not logged_in and initial_fp is not None:
+                try:
+                    cookies = ctx.storage_state().get("cookies", [])
+                except Exception:
+                    cookies = []
+                if (any(c.get("name") == LOGIN_COOKIE and c.get("value") for c in cookies)
+                        and _fingerprint_from_cookies(cookies) != initial_fp):
+                    logged_in = True
+                    print("[fb] New login detected at window close; saving session.")
             if logged_in:
                 try:
                     saved_cookies = save_state(ctx)
@@ -367,18 +475,44 @@ def login(timeout: int = 0, verbose: bool = True) -> dict:
             except Exception:
                 pass
 
+    # Verify the session the way a scrape will use it: a fresh headless
+    # context on the profile, navigated live. Cookie presence alone is not
+    # proof — Facebook can revoke a session seconds after it is written.
+    verified = False
+    verify_reason = None
+    if logged_in:
+        try:
+            with sync_playwright() as pw:
+                vctx = launch_context(pw, headless=True)
+                try:
+                    probe = probe_session(vctx)
+                    verified = bool(probe["logged_in"])
+                    verify_reason = probe["reason"]
+                finally:
+                    try:
+                        vctx.close()
+                    except Exception:
+                        pass
+        except Exception as exc:
+            verify_reason = f"verification_error: {type(exc).__name__}"
+
     result = {
-        "ok": bool(logged_in),
+        "ok": bool(logged_in and verified),
         "logged_in": bool(logged_in),
+        "verified": verified,
+        "verify_reason": verify_reason,
         "window_closed_by_user": bool(closed_by_user),
         "profile_dir": str(profile_dir()),
-        "state_file_written": state_file().exists(),
+        "state_file_written": bool(logged_in and saved_cookies > 0),
         "cookie_count": saved_cookies,
         "message": (
-            "Login successful. Session saved for future use."
-            if logged_in
+            "Login successful and verified. Session saved for future use."
+            if logged_in and verified
             else "Login was not completed before the window closed. "
             "Run the login command again."
+            if not logged_in
+            else "Cookies were saved, but Facebook did not accept them "
+                 f"(reason: {verify_reason}). Run the login command again."
         ),
     }
     print(f"[fb] {result['message']}")
@@ -400,8 +534,47 @@ def _wait_home_ready(page, timeout_ms: int = 2500) -> None:
         page.wait_for_timeout(200)
 
 
+def probe_session(ctx, nav_timeout: int = 45000, settle_s: float = 8.0) -> dict:
+    """Navigate to Facebook and classify whether it accepts this context's cookies.
+
+    Returns a dict with ``logged_in`` and a machine-readable ``reason``:
+    ok | login | checkpoint | captcha | cookies_rejected | not_loaded.
+
+    This is the only place that decides "valid": cookie presence before the
+    navigation is not evidence, because Facebook can revoke or clear cookies
+    the moment it serves the page.
+    """
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    result = {"logged_in": False, "reason": "not_loaded", "wall": None, "url": ""}
+    try:
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=nav_timeout)
+    except Exception:
+        pass
+
+    deadline = time.time() + settle_s
+    while time.time() < deadline:
+        wall = login_wall_state(page)
+        if wall in ("login", "checkpoint", "captcha"):
+            result.update(reason=wall, wall=wall, url=page.url)
+            return result
+        if page.locator('div[role="navigation"], div[role="main"]').count() > 0:
+            break
+        page.wait_for_timeout(250)
+
+    result["wall"] = login_wall_state(page)
+    if result["wall"]:
+        result["reason"] = result["wall"]
+        return result
+    if has_login_cookie(ctx):
+        result.update(logged_in=True, reason="ok", url=page.url)
+    else:
+        # Cookie was there (maybe restored from the backup) but Facebook dropped it.
+        result.update(reason="cookies_rejected", url=page.url)
+    return result
+
+
 def status(live: bool = True, headless: bool = True) -> dict:
-    """Check whether the saved session is present and still valid."""
+    """Check whether the saved session is present and still valid (live check)."""
     from playwright.sync_api import sync_playwright
 
     result = {
@@ -409,6 +582,9 @@ def status(live: bool = True, headless: bool = True) -> dict:
         "session_present": False,
         "session_valid": False,
         "wall": None,
+        "reason": None,
+        "restored_from_backup": False,
+        "backup_discarded": False,
         "profile_exists": profile_dir().exists(),
         "state_file_exists": state_file().exists(),
         "data_dir": str(data_dir()),
@@ -420,50 +596,76 @@ def status(live: bool = True, headless: bool = True) -> dict:
         result["message"] = "No session found. Run the login command."
         return result
 
+    try:
+        ensure_profile_free()
+    except RuntimeError as exc:
+        result["status"] = "profile_in_use"
+        result["message"] = str(exc)
+        return result
+
     with sync_playwright() as pw:
         ctx = launch_context(pw, headless=headless)
         try:
-            restore_state_if_needed(ctx)
-            result["session_present"] = has_login_cookie(ctx)
-            if not result["session_present"]:
+            restored = restore_state_if_needed(ctx)
+            result["restored_from_backup"] = restored
+
+            if not has_login_cookie(ctx):
                 result["status"] = "not_logged_in"
-                result["message"] = "Session cookies missing. Run the login command."
+                result["message"] = "No session cookies in the profile or backup. Run the login command."
                 return result
 
-            if live:
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            if not live:
+                result["session_present"] = True
+                result["session_valid"] = True
+                result["logged_in"] = True
+                result["status"] = "valid"
+                result["reason"] = "cookie_present"
+                result["message"] = "Session cookie present (network check skipped)."
+                return result
+
+            probe = probe_session(ctx)
+            result.update(probe)
+            # Presence is now a post-navigation fact, not a pre-navigation guess.
+            result["session_present"] = bool(probe["logged_in"] or has_login_cookie(ctx))
+            result["logged_in"] = bool(probe["logged_in"])
+            result["session_valid"] = bool(probe["logged_in"])
+            result["status"] = "valid" if probe["logged_in"] else "expired"
+
+            if probe["logged_in"]:
+                # Keep the backup in sync so it can't rot behind the profile.
                 try:
-                    page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45_000)
-                    _wait_home_ready(page)
+                    save_state(ctx)
                 except Exception:
                     pass
-                wall = login_wall_state(page)
-                result["wall"] = wall
-                if wall == "login":
-                    result["status"] = "expired"
-                    result["message"] = (
-                        "Session expired (Facebook shows a login form). "
-                        "Run the login command again."
-                    )
-                elif wall in ("checkpoint", "captcha"):
-                    result["status"] = "verification_required"
-                    result["message"] = (
-                        "Facebook requires manual verification (checkpoint/CAPTCHA). "
-                        "Run the login command and complete it manually."
-                    )
-                else:
-                    ok = has_login_cookie(ctx)
-                    result["session_valid"] = ok
-                    result["logged_in"] = ok
-                    result["status"] = "valid" if ok else "expired"
-                    result["message"] = (
-                        "Session is valid." if ok else "Session is not valid. Run the login command."
-                    )
+                result["message"] = "Session is valid."
+                return result
+
+            if restored:
+                # The backup was rejected: drop it and the injected cookies so the
+                # next run doesn't re-inject a dead session.
+                try:
+                    ctx.clear_cookies()
+                except Exception:
+                    pass
+                try:
+                    if state_file().exists():
+                        state_file().unlink()
+                        result["backup_discarded"] = True
+                except OSError:
+                    pass
+                result["message"] = (
+                    "Saved session is revoked or rejected by Facebook "
+                    "(cookies present but not accepted). Please log in again."
+                )
+            elif probe["reason"] in ("checkpoint", "captcha"):
+                result["message"] = (
+                    "Facebook requires manual verification (checkpoint/CAPTCHA). "
+                    "Run the login command and complete it manually."
+                )
             else:
-                result["session_valid"] = result["session_present"]
-                result["logged_in"] = result["session_present"]
-                result["status"] = "valid" if result["session_present"] else "not_logged_in"
-                result["message"] = "Session cookie present (network check skipped)."
+                result["message"] = (
+                    "Facebook shows a login/verification wall. Run the login command."
+                )
         finally:
             try:
                 ctx.close()

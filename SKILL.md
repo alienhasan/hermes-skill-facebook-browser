@@ -19,6 +19,9 @@ modification is ever performed. CAPTCHA / checkpoints are never bypassed.
 - The user gives a Facebook **Post URL** and wants the post + comments/replies.
 - The user wants to check, refresh, log out of, or delete the saved session.
 
+Scope: the built-in commands cover timelines, posts and comments — not the
+About/Contact Info tab. Don't report contact details from them.
+
 ## Skill files
 
 ```
@@ -39,8 +42,16 @@ Runtime data (never committed): `~/.local/share/facebook-browser/`
 - `profile/` persistent Chromium profile (cookies, localStorage) — mode 0700
 - `session_state.json` storage-state backup — mode 0600
 - `outputs/` exported JSON/CSV/MD files
+- `venv/` Playwright venv created by `scripts/setup.sh`
 
 Override the data dir with `FB_DATA_DIR=/path`.
+
+Public repo (source of truth for this skill):
+https://github.com/alienhasan/hermes-skill-facebook-browser — install with
+`git clone <repo> ~/.hermes/skills/social-media/facebook-browser` then
+`bash scripts/setup.sh`. `hermes skills install <raw SKILL.md URL>` only fetches
+SKILL.md and would leave `scripts/` and `tests/` behind, so never recommend it
+for this skill.
 
 ## Commands
 
@@ -57,9 +68,15 @@ $FB login
 ```
 
 Opens a visible Chromium window on facebook.com. Tell the user to log in by
-hand and then **close the window**. The command detects the `c_user` cookie
-automatically, saves the session, and waits for the window to close.
-Never ask for the user's password or type credentials.
+hand and then **close the window**. The command detects the `c_user` cookie,
+saves the session, and keeps the window open until the user closes it (it also
+re-checks cookies on close, so a login completed inside the polling interval is
+not lost). Before exiting it reopens a headless context from the profile and
+navigates live to confirm Facebook actually accepts the session: exit code `0`
+only when that check passes. If it reports "Cookies were saved, but Facebook
+did not accept them", the login did not produce a usable session — log in
+again rather than scraping. Never ask for the user's password or type
+credentials.
 
 ### 2. Session status
 
@@ -67,9 +84,18 @@ Never ask for the user's password or type credentials.
 $FB status --json
 ```
 
-Exit code `0` = valid session. `2` = no session / expired → ask the user to run
-`$FB login`. `status: verification_required` = user must complete a
-CAPTCHA/checkpoint manually via `$FB login`.
+Exit code `0` = valid session. `2` = no session / expired / rejected →
+ask the user to run `$FB login`. `status: verification_required` = user must
+complete a CAPTCHA/checkpoint manually via `$FB login`;
+`status: profile_in_use` = another Chromium holds the profile (message lists
+PIDs) — close it and retry.
+
+`status` proves validity with a live navigation and reports `reason`
+(`ok`, `login`, `checkpoint`, `captcha`, `cookies_rejected`, `not_loaded`,
+`no_session`), plus `restored_from_backup` and `backup_discarded`. If the
+backup was rejected and discarded, the saved session is dead: log in again
+instead of re-running `status` in a loop. `session_present` is computed after
+navigation, so it can no longer say "present" while `logged_in` is false.
 
 ### 3. Scrape a Page timeline
 
@@ -154,12 +180,23 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 
 1. Run `$FB status --json`. If it returns exit code 2 (or `status` != `valid`),
    **stop and ask the user to log in manually** with `$FB login`, then re-check.
-2. Run `$FB page <url>` or `$FB post <url>` with the requested limits.
+   If `reason` is `cookies_rejected` or `backup_discarded` is true, the saved
+   session was revoked — do not retry the check; log in once and verify.
+2. Run `$FB page <url>` or `$FB post <url>` with the requested limits. Expect
+   ~8s for one post and ~15-45s for a page. For anything bigger (many posts,
+   high `--max-scrolls`) launch it with `terminal(background=true,
+   notify=true)` instead of blocking the turn, and read the JSON summary file
+   afterwards. Shell background wrappers (`nohup`, `&`) are rejected by the
+   runtime, so use that flag form only.
+   If a run was interrupted, check `ls -lt ~/.local/share/facebook-browser/outputs/`
+   for the stem before re-running — a partial run may already have written files.
 3. Parse the JSON summary printed to stdout: `posts`, `comments`, `files`
    (paths to JSON/CSV/Markdown), `warnings`, `preview`.
 4. Read/share the exported files from `files` (JSON has nested comment trees;
    CSV has one row per post and one row per comment with `depth`).
 5. Report counts and file paths; never dump cookies, tokens or session files.
+   Say which posts/comments could not be retrieved (the `warnings` list) instead
+   of silently dropping them.
 
 ## Exit codes
 
@@ -191,27 +228,38 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
   pick. See `references/facebook-dom-extraction.md`.
 - **Playwright persistent profiles only persist cookies that have an `expires`
   value.** Session cookies (no expiry) vanish when the context closes, which
-  silently breaks any seeded/test session. Real Facebook `c_user` cookies
-  have an expiry, so manual logins persist; when seeding a test profile, set
-  `expires` in the future.
-- **An invalid saved cookie is cleared by Facebook on the next navigation.**
-  After a failed live check the profile may report `no_session` instead of
-  `expired`; both are the same instruction to the user: run `$FB login`.
+  silently breaks any seeded/test session. When seeding a test profile, set
+  `expires` in the future — but a future expiry is not proof the Facebook
+  session is alive; see `references/session-lifecycle.md`.
+- **Cookie presence is not session validity.** Facebook can revoke `c_user`/`xs`
+  server-side; they sit in the profile until the next navigation, then get
+  cleared, and a future max-age is only an upper bound on liveness. Decide with
+  `probe_session()` (live navigation), never a pre-navigation cookie check.
+  When a restored backup is rejected, `status` reports `cookies_rejected` and
+  discards it so it can't be re-injected; don't loop on the check.
+- **A stale Chromium can hold the profile open.** `ensure_profile_free()` scans
+  `/proc` for Chrome processes using the profile and fails with
+  `status: profile_in_use` (or a login error) instead of writing into a
+  contested profile. Close that window and retry.
 - **`python3 -m venv` can fail on distro Pythons without `ensurepip`
   (`python3-venv` not installed).** Fall back to the `python3` on PATH that
   bundles pip (the Hermes-bundled interpreter works), then
   `pip install playwright==1.62.0`; Playwright reuses any Chromium already in
   `~/.cache/ms-playwright`. Run `scripts/setup.sh` to do this.
-- **Page name is not the first `<h1>`.** Facebook renders hidden panels (Notifications) before the page header, so `document.querySelector('h1')` often returns "Notifications". Derive the name from `document.title` (strip the leading `(N) ` and trailing ` | Facebook`) or the URL slug; for post exports use the post's author name. See `references/facebook-dom-extraction.md`.
+- **Page name is not the first `<h1>` and is not ready at first paint.**
+  Facebook renders hidden panels (Notifications) before the header, and while
+  the timeline hydrates `document.title` is the placeholder `"(N) Facebook"`.
+  Use `_wait_page_identity()` (polls `PAGE_META_JS` until title/name is real)
+  and then `_refine_page_name()` (falls back to the dominant post author) —
+  never a fixed sleep, and never trust either signal raw. For post exports use
+  the post's author name. See `references/facebook-dom-extraction.md`.
 - **Keep `comment_id` when canonicalising comment links.** Comment permalinks live on profile URLs too (`/<user>?comment_id=…`); stripping the query collapses distinct comments into one dedupe key. Canonicalise post URLs separately (strip `comment_id`) and prefer the user-supplied permalink over a photo URL derived from comment anchors.
 - **Extraction is best-effort by design.** When 0 posts or 0 comments come back,
   report the `warnings` field rather than retrying in a loop; Facebook markup
   changes and some content is not visible to the logged-in account.
-- **Never trust the page identity on first paint.** While the timeline hydrates,
-  `document.title` is the placeholder `"(N) Facebook"` and the header node can
-  hold the same string, so a fast scrape names the page `"(5) Facebook"`.
-  `_wait_page_identity()` polls until title or name is real — keep it before
-  reading `PAGE_META_JS` in `scrape_page`. Don't replace it with a fixed sleep.
+- **Never trust the page identity on first paint** (see the page-name pitfall
+  above). `_wait_page_identity()` / `_refine_page_name()` exist exactly for
+  this; don't drop them when simplifying `scrape_page`.
 - **Playwright's sync API is not thread-safe per instance.** Parallel
   enrichment gives each worker its own `sync_playwright()` + browser context
   built from `ctx.storage_state()`; never pass the persistent context or a page
@@ -231,13 +279,20 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 
 - `references/facebook-dom-extraction.md` — selector map, extraction rules,
   and offline/live verification recipes.
+- `references/session-lifecycle.md` — the two session stores, the live
+  verification gate, status semantics, and the diagnosis recipe when a login
+  doesn't stick.
 
 ## Troubleshooting
 
 - `no display` / headed browser fails: ensure WSLg/desktop is available
   (`/tmp/.X11-unix/X0` exists); the launcher sets `DISPLAY=:0` automatically.
-- Session keeps expiring: run `$FB login` again; close the window cleanly after
-  logging in so the profile flushes to disk.
+- Session keeps expiring: run `$FB status --json` and read `reason`.
+  `cookies_rejected` means the saved session (often the backup) is revoked —
+  log in fresh and don't re-run the check. `profile_in_use` means another
+  Chromium holds the profile — close it and retry. If `login` reports
+  "cookies saved but not accepted", the session itself is being revoked: stop
+  retrying and investigate before scraping.
 - 0 posts extracted: Facebook changed markup or content is restricted; report
   the warning, do not loop forever.
 - Markdown/CSV paths are printed as JSON fields in the command summary.
@@ -246,8 +301,9 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 
 ```bash
 cd ~/.hermes/skills/social-media/facebook-browser
-~/hermesworkspace/facebook-automation/.venv/bin/python tests/test_extract_fixture.py
-~/hermesworkspace/facebook-automation/.venv/bin/python tests/test_new_dom_fixture.py
+V=~/.local/share/facebook-browser/venv/bin/python   # created by scripts/setup.sh
+$V tests/test_extract_fixture.py
+$V tests/test_new_dom_fixture.py
 ```
 
 See `references/facebook-dom-extraction.md` for the selector map and how to

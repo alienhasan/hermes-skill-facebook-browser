@@ -43,7 +43,7 @@ def cmd_login(args) -> int:
     res = fb_session.login(timeout=args.timeout)
     if args.json:
         _print_json(res)
-    return EXIT_OK if res.get("logged_in") else EXIT_LOGIN
+    return EXIT_OK if res.get("ok") else EXIT_LOGIN
 
 
 def cmd_status(args) -> int:

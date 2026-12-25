@@ -50,10 +50,13 @@ Facebook ships two markup variants (legacy and the 2026 feed); both are handled.
   `role="button"` and may not respond to scripted clicks; permalink pages are
   the reliable source for replies.
 - **Page name:** never trust the first `<h1>` — Facebook renders hidden panels
-  (Notifications, dialogs) ahead of the header. Use the cleaned document title
-  (`(N) Name | Facebook` → `Name`), falling back to the URL slug while skipping
-  route segments (`photo`, `posts`, `reel`, `watch`, `permalink.php`, `story.php`,
-  `groups`); for a post scrape prefer the post's extracted author name.
+  (Notifications, dialogs) ahead of the header — and never trust the first paint:
+  while the timeline hydrates `document.title` is the placeholder `"(N) Facebook"`.
+  `_wait_page_identity()` polls `PAGE_META_JS` until title/name is real, then
+  `_refine_page_name()` falls back to the dominant post author when only the URL
+  slug resolved. Skip route segments (`photo`, `posts`, `reel`, `watch`,
+  `permalink.php`, `story.php`, `groups`); for a post scrape prefer the post's
+  extracted author name.
 - **Canonical links:** keep `comment_id` on comment links (profile-URL comment
   permalinks would otherwise collapse distinct comments into one dedupe key);
   strip `comment_id`, `__cft__`, `__tn__` only when deriving the post permalink.
@@ -69,7 +72,7 @@ Facebook ships two markup variants (legacy and the 2026 feed); both are handled.
 |---|---|---|
 | Adaptive waits | `_wait_signal(page, JS, arg, baseline, timeout_ms)` in `fb_scrape.py`; signals `FEED_SIGNAL_JS` (scrollHeight + card count), `COMMENT_SIGNAL_JS` (comment/reply article count scoped to the card, falling back to document), `EXPANDER_COUNT_JS` (visible expanders matching `EXPAND_PATTERN`) | Actions resume as soon as the DOM reacts; `--delay` is only the poll budget, not a sleep |
 | Navigation settle | `_goto()` → `_wait_for_posts()` (polls card selector, 300ms settle) instead of a 1.8–2.7s fixed sleep | Saves ~2s per page load |
-| Page identity | `_wait_page_identity()` polls `PAGE_META_JS` until title/name is not `"(N) Facebook"` | Prevents the `"(5) Facebook"` page-name bug introduced by removing fixed sleeps |
+| Page identity | `_wait_page_identity()` polls `PAGE_META_JS` until title/name is not `"(N) Facebook"`; `_refine_page_name()` falls back to the dominant post author over the URL slug | Prevents the `"(5) Facebook"` / bare-slug page-name bugs that show up once fixed sleeps are removed |
 | Engine-level media block | `fb_session._browser_args()` (`imagesEnabled=false`, `--disable-remote-fonts`, autoplay gesture policy) | Faster, lighter page loads with zero per-request Python round-trips |
 | Parallel enrichment | `_enrich_parallel()` + `_enrich_worker()`; each worker = own `sync_playwright()`, own non-persistent context seeded with `ctx.storage_state()` | Turns N sequential permalink opens into ceil(N/workers) batches; profile dir is never shared between threads |
 | Aggressive stop conditions | phase-1 `stale >= 2`, comment loop `no_progress >= 2`, enrichment `max_scrolls = min(max_scrolls, 6)` | Avoids paying for rounds that add nothing |
@@ -85,7 +88,7 @@ headless, WSL): `fb status` ≈ 4s, single `fb post` ≈ 8s, 2-post `fb page` �
 
    ```bash
    cd ~/.hermes/skills/social-media/facebook-browser
-   V=~/hermesworkspace/facebook-automation/.venv/bin/python
+   V=~/.local/share/facebook-browser/venv/bin/python   # created by scripts/setup.sh
    $V tests/test_extract_fixture.py       # legacy markup
    $V tests/test_new_dom_fixture.py       # 2026 markup (virtualized card, aria metrics, reply)
    ```
