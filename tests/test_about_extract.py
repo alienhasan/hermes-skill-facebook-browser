@@ -29,6 +29,7 @@ def test_candidates_root_then_about():
     assert candidate_urls("facebook.com/BarshaOnline") == [
         "https://facebook.com/BarshaOnline",
         "https://facebook.com/BarshaOnline/about",
+        "https://facebook.com/BarshaOnline/directory_contact_info",
     ]
 
 
@@ -36,6 +37,7 @@ def test_candidates_about_then_root():
     assert candidate_urls("https://www.facebook.com/BarshaOnline/about") == [
         "https://www.facebook.com/BarshaOnline/about",
         "https://www.facebook.com/BarshaOnline",
+        "https://www.facebook.com/BarshaOnline/directory_contact_info",
     ]
 
 
@@ -43,6 +45,7 @@ def test_candidates_dedupe_trailing_slash():
     assert candidate_urls("https://www.facebook.com/BarshaOnline/") == [
         "https://www.facebook.com/BarshaOnline",
         "https://www.facebook.com/BarshaOnline/about",
+        "https://www.facebook.com/BarshaOnline/directory_contact_info",
     ]
 
 

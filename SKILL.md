@@ -19,14 +19,15 @@ modification is ever performed. CAPTCHA / checkpoints are never bypassed.
 - The user gives a Facebook **Post URL** and wants the post + comments/replies.
 - The user wants a page's **About / Contact info** (business email, phone,
   location, links) — see `references/page-contact-info.md`. The About tab often
-  does not render; the contact line usually appears in the page intro
-  ("For Commercial Purposes: ...").
+  does not render and its Contact info section stays collapsed; the reliable
+  source is the `/directory_contact_info` tab, with the page intro sometimes
+  carrying a `For Commercial Purposes: <email>` line.
 - The user wants to check, refresh, log out of, or delete the saved session.
 
-Scope: the built-in commands cover timelines, posts and comments — not the
-About/Contact Info tab. For contact details (business email, phone, location),
-use the manual recipe in `references/page-contact-info.md`; don't take them from
-the built-in commands.
+Scope: the built-in commands cover timelines, posts and comments, plus
+`fb about` for a page's public contact email. For phone numbers, location and
+the full Contact info table, use `references/page-contact-info.md` (or fall
+back to it when `fb about` finds nothing).
 
 ## Skill files
 
@@ -38,6 +39,7 @@ scripts/fb_scrape.py    page + post scraping (scroll, expand comments, limits)
 scripts/fb_extract_js.py  DOM extraction JavaScript (legacy + 2026 DOM)
 scripts/fb_extract.py   normalisation / date parsing / comment trees
 scripts/fb_export.py    JSON / CSV / Markdown writers
+scripts/fb_about.py     About/contact email extraction
 scripts/setup.sh        one-time venv + dependency install
 tests/                  offline fixture tests + About-helper unit tests (no login needed)
 requirements.txt        playwright==1.62.0
@@ -136,19 +138,158 @@ Useful flags (both `page` and `post`):
 - `--no-expand-comments` skip clicking "view more comments/replies"
 - `--json` machine-readable output only (always used for scrape summaries)
 
-### 5. Extract About / contact info
+### 5. Extract Page contact information (About and other sections)
+
+`fb page` and `fb post` read the timeline, not the About/Contact info tab.
+Use `fb about` when the user wants a public Page's business contact details.
 
 ```bash
 $FB about "https://www.facebook.com/<page>"
 $FB about "https://www.facebook.com/<page>/about" --json
 ```
 
-Opens the logged-in profile and tries the page URL, its `/about` tab, then the
-root, returning any email addresses visible in the rendered text with a short
-snippet around each. Requires a valid session; if the probe fails it exits 2
-and says to run `fb login`. The rendered text is written to
-`outputs/about_<page>.txt`. Exit 0 = email found, 2 = not logged in, 1 = other
-failure.
+**What it does:** with a verified session, it opens up to three URLs — the page
+root, `/about`, and `/directory_contact_info` — saves each rendered page to
+`outputs/about_<slug>_<n>.txt`, and returns any email addresses found (with a
+snippet and the source URL). Exit codes: `0` = at least one email, `2` = not
+logged in (run `fb login`), `1` = other failure.
+
+The command returns emails only. For phone numbers, websites and addresses,
+read the saved text files using the patterns below — do not infer them.
+
+#### Page sections and where contact details live
+
+- **Intro / header** — page name, category, follower count, and often one
+  business line such as `For Commercial Purposes: email@...`; sometimes the
+  primary link or a "Message" button.
+- **About tab** — Bio, Category, Details, Links, Work, and Contact info.
+- **Details / Contact info** — the usual place for a street address, phone,
+  website and opening hours; may be collapsed or require "See more".
+- **Links** — the official website and social profiles (e.g. Instagram).
+- **Page transparency** — publisher/owner metadata; not a contact method.
+- **Photos / Reels / Followers / Reviews** — content, not contact details.
+
+The About tab can be very short (a few hundred characters) while the main page
+carries Details/Links. Check both; the command saves all three pages' text for
+this reason.
+
+#### Navigating and collecting
+
+1. Run `fb about <url>` (root or `/about`); it tries all three candidates and
+   writes a text file for each.
+2. Read the text files. For anything the command does not return (phone,
+   website, address), use the patterns below and keep the surrounding snippet.
+3. If a section is collapsed, expand it read-only: "See more", "Contact info",
+   "Details", "Links", "See all". Re-read after expanding. Do not click
+   anything that posts, messages, or submits a form.
+4. If the About tab is sparse or a field is missing, check the main page intro
+   and Details; mobile and desktop layouts differ, and some Pages expose
+   contact details only after expansion.
+5. URL variants: `/<page>`, `/<page>/about`, `/<page>/directory_contact_info`,
+   `?sk=about`, `profile.php?id=<id>`. The command already tries the first
+   three; use the others manually if needed.
+6. Wait for the page to hydrate (no skeleton text) before extracting. A short
+   or unchanged page may still be loading.
+
+#### Email addresses
+
+- **Where:** the intro line ("For Commercial Purposes: ..."), Contact info,
+  Bio, sometimes Details.
+- **How:** the command returns them. To find more, scan the saved text with
+  `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`, de-duplicate, and keep the
+  order of first appearance.
+- **Read them correctly:** a "For Commercial Purposes" address is the Page's
+  business contact, not necessarily general support. Role addresses
+  (info@, inquiries@) are still valid; personal addresses may belong to a
+  representative. List every address with its snippet; do not guess
+  first.last@domain or treat the site's domain as an email.
+
+#### Phone numbers
+
+- **Where:** Contact info / Details / About, occasionally the intro.
+- **How:** look for labels `Phone`, `Mobile`, `Phone number`, `WhatsApp`,
+  `Cell`. Accept international (+country code) and local forms. Keep the
+  original and a normalized digit form (7-15 digits). Require a phone label or
+  a leading `+`; do not pull numbers out of posts, post IDs, dates or follower
+  counts. If no labelled number exists, report "not published" — do not infer
+  from an area code or a website.
+
+#### Website URLs
+
+- **Where:** Links / Details / Contact info; often one official site plus
+  social profiles.
+- **How:** collect `http(s)://...`, `www....`, and bare domains with common
+  TLDs (`.com`, `.org`, `.net`, `.edu`, `.gov`, `.io`, `.bd`, etc.). Exclude
+  Facebook internal domains (`facebook.com`, `fbcdn.net`, `fbsbx.com`) and
+  de-duplicate. Label the official website versus social profiles.
+- **Watch for noise:** the main page includes post content, so a domain in a
+  post headline (e.g. a news site) is not the Page's website. Verify against
+  Links/Details before reporting.
+
+#### Business addresses
+
+- **Where:** Details / Contact info; sometimes a street address, often only
+  city/country (e.g. `Dhaka, Bangladesh`), sometimes hours.
+- **How:** read labelled `Address`, `Street address`, `Located in`,
+  `Location`. If only city/country is shown, report it as a location, not a
+  street address. Do not infer a street, zip or phone from the city, area code
+  or page name. If nothing is shown, report "not published".
+- Expansion may be required; if it does not render, say so rather than guessing.
+
+#### Other relevant contact information
+
+- Category (e.g. Artist), Work/Company, page name/verification, opening hours,
+  and any explicitly listed links. "Message" is an action, not an address.
+- Record only public, Page-level business information. Do not collect private
+  individuals' details or anything that requires a login/agreement.
+
+#### Handling missing information
+
+- Distinguish three cases: **not published**, **not loaded / needs expansion**,
+  and **wrong tab**. Only the first is a genuine "no".
+- An empty command result means it found no email — not that the Page has no
+  contact details. Confirm in the saved text and the other candidates.
+- If a field is absent after checking the intro, About, Details, Links and all
+  three saved pages, report "not published" and list where you looked.
+- Never infer an email format, phone number, or address from the Page name,
+  domain, handle, or city.
+- If login/checkpoint/`profile_in_use` blocks the read (exit 2/3), fix the
+  session first; a login wall is not evidence of missing contact info.
+
+#### Reporting accurately
+
+- Quote the snippet and name the section and source URL for every value.
+- Label commercial vs general contact, and Page-stated vs inferred (prefer not
+  inferred).
+- Keep original values; show normalized phone forms alongside, not instead.
+- Separate "not published" from "not shown because the page did not render".
+- Include the text file paths for audit and list what you checked.
+- Public Page business contact only; no private individuals' data.
+
+Report template:
+
+```
+Page: Barsha — https://www.facebook.com/BarshaOnline
+Sources: About (short), main page intro/Details, /directory_contact_info
+Email: email@vmabd.com — "For Commercial Purposes: email@vmabd.com"
+Phone: not published
+Website: instagram.com — Links (social profile); no official website stated
+Address: not published; Details lists location "Dhaka, Bangladesh" (city/country only, no street address)
+Other: Category — Artist; 1.9M followers (page-stated)
+Files: outputs/about_BarshaOnline_1.txt, ..._2.txt, ..._3.txt
+Notes: phone/address absent after checking intro, About, Details and Links;
+values read from rendered text, not inferred.
+```
+
+#### Troubleshooting
+
+- Exit 2 / login wall: run `fb login`, close, verify, retry.
+- `profile_in_use`: another Chromium holds the profile; close it and retry.
+- Very short About text: normal for some Pages; use the main page/Details and
+  the other saved files.
+- Redirects to `/directory_contact_info`: expected; the command follows them.
+- Tabs that stay empty: may need expansion or a different locale/desktop view;
+  report what rendered rather than filling gaps.
 
 ### 6. Logout / delete session
 
@@ -293,6 +434,12 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 - **Never trust the page identity on first paint** (see the page-name pitfall
   above). `_wait_page_identity()` / `_refine_page_name()` exist exactly for
   this; don't drop them when simplifying `scrape_page`.
+- **A Page's Contact info is usually on the `/directory_contact_info` tab, not
+  in `/about` body text.** The About page renders directory entries (Intro,
+  Category, Personal details, Details, Links, Contact info, Privacy...) as
+  collapsed sections, so the email/phone appear only when that specific
+  directory page is opened — probe it directly instead of concluding there is
+  no contact email.
 - **Playwright's sync API is not thread-safe per instance.** Parallel
   enrichment gives each worker its own `sync_playwright()` + browser context
   built from `ctx.storage_state()`; never pass the persistent context or a page
@@ -307,6 +454,16 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 - **Never verify with a real scrape before login.** Offline fixture test + the
   planted-cookie `status` check cover extractor, exporter and wall detection
   without touching the user's account.
+
+## Maintenance (public skill repo)
+
+When changing this skill and pushing it: compile every script, run
+`tests/test_extract_fixture.py`, `tests/test_new_dom_fixture.py` and
+`tests/test_about_extract.py`, then run a live smoke (`$FB status --json` plus
+a minimal `fb page` or `fb about`) if the change touches runtime behavior.
+The repo is public: keep `profile/`, `session_state.json`, `outputs/` and
+`__pycache__/` out of commits, and check the commit for cookie/token values
+before pushing.
 
 ## References
 

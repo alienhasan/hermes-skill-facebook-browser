@@ -37,7 +37,7 @@ def candidate_urls(url: str) -> list[str]:
     else:
         root, about = base, base + "/about"
     out = []
-    for candidate in (base, about, root):
+    for candidate in (base, about, root, root + "/directory_contact_info"):
         if candidate not in out:
             out.append(candidate)
     return out
@@ -107,6 +107,7 @@ def extract(url: str, headless: bool = True, log=print) -> dict:
         "sources": [],
         "warnings": [],
         "text_file": None,
+        "text_files": [],
         "session": {},
     }
 
@@ -127,7 +128,7 @@ def extract(url: str, headless: bool = True, log=print) -> dict:
                 )
                 return result
 
-            for candidate in candidate_urls(url):
+            for index, candidate in enumerate(candidate_urls(url), start=1):
                 page = ctx.new_page()
                 try:
                     log(f"[fb about] loading {candidate}")
@@ -145,7 +146,9 @@ def extract(url: str, headless: bool = True, log=print) -> dict:
                         result["warnings"].append(f"no email found on {candidate}")
                         continue
 
-                    result["emails"] = emails
+                    for email in emails:
+                        if email not in result["emails"]:
+                            result["emails"].append(email)
                     result["sources"].append(
                         {
                             "url": page.url,
@@ -154,12 +157,11 @@ def extract(url: str, headless: bool = True, log=print) -> dict:
                         }
                     )
                     result["ok"] = True
-                    result["final_url"] = page.url
 
-                    out = S.outputs_dir() / f"about_{_slug(page.url)}.txt"
+                    out = S.outputs_dir() / f"about_{_slug(page.url)}_{index}.txt"
                     out.write_text(text, encoding="utf-8")
-                    result["text_file"] = str(out)
-                    break
+                    result["text_files"].append(str(out))
+                    result["text_file"] = result["text_file"] or str(out)
                 finally:
                     page.close()
         finally:
