@@ -17,10 +17,16 @@ modification is ever performed. CAPTCHA / checkpoints are never bypassed.
 - The user gives a Facebook **Page/Profile URL** and wants posts, dates, text,
   URLs, comments/replies and public engagement metrics.
 - The user gives a Facebook **Post URL** and wants the post + comments/replies.
+- The user wants a page's **About / Contact info** (business email, phone,
+  location, links) — see `references/page-contact-info.md`. The About tab often
+  does not render; the contact line usually appears in the page intro
+  ("For Commercial Purposes: ...").
 - The user wants to check, refresh, log out of, or delete the saved session.
 
 Scope: the built-in commands cover timelines, posts and comments — not the
-About/Contact Info tab. Don't report contact details from them.
+About/Contact Info tab. For contact details (business email, phone, location),
+use the manual recipe in `references/page-contact-info.md`; don't take them from
+the built-in commands.
 
 ## Skill files
 
@@ -33,7 +39,7 @@ scripts/fb_extract_js.py  DOM extraction JavaScript (legacy + 2026 DOM)
 scripts/fb_extract.py   normalisation / date parsing / comment trees
 scripts/fb_export.py    JSON / CSV / Markdown writers
 scripts/setup.sh        one-time venv + dependency install
-tests/                  offline fixture tests (old DOM + new DOM, no login needed)
+tests/                  offline fixture tests + About-helper unit tests (no login needed)
 requirements.txt        playwright==1.62.0
 README.md               install, usage, verification, security notes
 ```
@@ -77,6 +83,10 @@ only when that check passes. If it reports "Cookies were saved, but Facebook
 did not accept them", the login did not produce a usable session — log in
 again rather than scraping. Never ask for the user's password or type
 credentials.
+
+If the profile is already validly signed in, the command skips the window and
+reports `Already signed in; session verified.` — don't open a login window
+pointlessly.
 
 ### 2. Session status
 
@@ -126,7 +136,21 @@ Useful flags (both `page` and `post`):
 - `--no-expand-comments` skip clicking "view more comments/replies"
 - `--json` machine-readable output only (always used for scrape summaries)
 
-### 5. Logout / delete session
+### 5. Extract About / contact info
+
+```bash
+$FB about "https://www.facebook.com/<page>"
+$FB about "https://www.facebook.com/<page>/about" --json
+```
+
+Opens the logged-in profile and tries the page URL, its `/about` tab, then the
+root, returning any email addresses visible in the rendered text with a short
+snippet around each. Requires a valid session; if the probe fails it exits 2
+and says to run `fb login`. The rendered text is written to
+`outputs/about_<page>.txt`. Exit 0 = email found, 2 = not logged in, 1 = other
+failure.
+
+### 6. Logout / delete session
 
 ```bash
 $FB logout              # clear cookies, keep profile
@@ -237,6 +261,15 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
   `probe_session()` (live navigation), never a pre-navigation cookie check.
   When a restored backup is rejected, `status` reports `cookies_rejected` and
   discards it so it can't be re-injected; don't loop on the check.
+- **A login window must never treat a restored backup cookie as a fresh
+  login.** Snapshot a hashed fingerprint of `c_user`/`xs` at startup and count
+  a login only when it changes; otherwise a revoked backup gets saved and
+  "verified" as a login, and the next run dies in seconds.
+- **While a login window is open, `fb status` returns `profile_in_use`** (the
+  profile is held). To check whether a login registered, read the profile
+  Cookies DB for `c_user`/`xs` rows — names and counts only, never values —
+  then close the window so the login command can verify. Don't scrape while it
+  is open.
 - **A stale Chromium can hold the profile open.** `ensure_profile_free()` scans
   `/proc` for Chrome processes using the profile and fails with
   `status: profile_in_use` (or a login error) instead of writing into a
@@ -282,6 +315,8 @@ faster polling on a quick network, `--delay 2` if Facebook starts throttling.
 - `references/session-lifecycle.md` — the two session stores, the live
   verification gate, status semantics, and the diagnosis recipe when a login
   doesn't stick.
+- `references/page-contact-info.md` — manual recipe for a page's About/Contact
+  info (email/phone/location) when the built-in commands don't cover it.
 
 ## Troubleshooting
 
@@ -304,6 +339,7 @@ cd ~/.hermes/skills/social-media/facebook-browser
 V=~/.local/share/facebook-browser/venv/bin/python   # created by scripts/setup.sh
 $V tests/test_extract_fixture.py
 $V tests/test_new_dom_fixture.py
+$V tests/test_about_extract.py
 ```
 
 See `references/facebook-dom-extraction.md` for the selector map and how to

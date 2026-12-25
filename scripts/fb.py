@@ -7,6 +7,7 @@ Commands
   fb status                    Check whether the saved session exists / is still valid
   fb page URL                  Scrape a Facebook Page timeline (posts + comments)
   fb post URL                  Scrape a single Facebook post (comments + replies)
+  fb about URL                 Extract a Page's About/contact info (emails)
   fb logout                    Clear session cookies from the persistent profile
   fb delete-session --yes      Delete the persistent profile and saved session
 
@@ -25,6 +26,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import fb_about
 import fb_export
 import fb_scrape
 import fb_session
@@ -184,6 +186,30 @@ def cmd_post(args) -> int:
     return _run_scrape(args, "post")
 
 
+def cmd_about(args) -> int:
+    res = fb_about.extract(args.url, log=lambda m: print(m, file=sys.stderr, flush=True))
+    if args.json:
+        _print_json(res)
+    else:
+        if res["ok"]:
+            print(f"emails: {', '.join(res['emails'])}")
+            for src in res["sources"]:
+                print(f"source: {src['url']}")
+                for snippet in src["snippets"]:
+                    print(f"  {snippet}")
+        else:
+            print("[fb about] no contact email found.", file=sys.stderr)
+        for warning in res["warnings"]:
+            print(f"  - {warning}", file=sys.stderr)
+        if res.get("text_file"):
+            print(f"text: {res['text_file']}")
+    if res["ok"]:
+        return EXIT_OK
+    if res.get("session", {}).get("logged_in") is False:
+        return EXIT_LOGIN
+    return EXIT_ERROR
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fb",
@@ -220,6 +246,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_scrape_args(p)
     p.add_argument("--max-posts", type=int, default=1, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_post)
+
+    p = sub.add_parser("about", help="Extract a Page's About/contact info, including email addresses")
+    p.add_argument("url", help="Facebook Page URL")
+    p.add_argument("--json", action="store_true", help="Print only the JSON summary")
+    p.set_defaults(func=cmd_about)
 
     p = sub.add_parser("logout", help="Clear session cookies (keeps profile directory)")
     p.add_argument("--json", action="store_true", help="Print JSON")

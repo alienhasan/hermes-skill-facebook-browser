@@ -112,7 +112,7 @@ facebook-browser/
 ├── .gitignore               Ignores session/profile/output data
 ├── scripts/
 │   ├── fb                   Bash launcher (finds the Playwright venv)
-│   ├── fb.py                CLI: login/status/page/post/logout/delete-session
+│   ├── fb.py                CLI: login/status/page/post/about/logout/delete-session
 │   ├── fb_session.py        Persistent profile, login, session checks
 │   ├── fb_scrape.py         Page & post scraping, scrolling, comment expansion
 │   ├── fb_extract_js.py     Extraction JavaScript (legacy + 2026 Facebook DOM)
@@ -229,7 +229,17 @@ $FB post "https://www.facebook.com/nasa/posts/1234567890" \
   --max-comments 200 --max-scrolls 20 --format all
 ```
 
-### 5. Logout / delete session
+### 5. Extract About / contact info
+
+```bash
+$FB about "https://www.facebook.com/<page>"
+```
+
+Prints the page's email(s) with a short snippet around each and writes the
+rendered text to `outputs/about_<page>.txt`. Requires a valid login (exit 2
+otherwise).
+
+### 6. Logout / delete session
 
 ```bash
 $FB logout                # clear cookies, keep profile directory
